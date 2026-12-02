@@ -26,9 +26,10 @@
 const DEFAULT_MAX_TOKENS = 1024;
 const DEFAULT_MODEL = "claude-sonnet-4-6";
 const MODEL_ALIASES = {
-  "claude-sonnet-4-6": "claude-sonnet-4-5",
-  "claude-opus-4-6":   "claude-opus-4-1-20250805",
-  "claude-haiku-4-5":  "claude-haiku-4-5-20251001",
+  // claude-sonnet-4-6 and claude-haiku-4-5 are themselves valid, current
+  // model IDs, no alias needed. claude-opus-4-6 maps to the current Opus
+  // snapshot since Anthropic retires dated snapshots over time.
+  "claude-opus-4-6": "claude-opus-4-8",
 };
 
 function corsHeaders(origin, allowed) {
