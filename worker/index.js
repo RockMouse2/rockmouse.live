@@ -19,9 +19,16 @@
  *   DIGEST_API_TOKEN   — random bearer token; the scheduled digest task sends
  *                        it as "Authorization: Bearer <token>". Unset = route returns 500.
  *
+ * Sign-in secrets (see worker/session.js):
+ *   RM_SESSION_SECRET   — signs the rm_session cookie. MUST be the same value on
+ *                         every *.rockmouse.live Worker that checks the sign-in.
+ *   ADMIN_EMAILS        — comma-separated emails allowed to open /admin/logins.
+ *
  * Plain vars (see wrangler.jsonc):
- *   ALLOWED_ORIGIN, DEFAULT_MODEL, MAX_TOKENS
+ *   ALLOWED_ORIGIN, DEFAULT_MODEL, MAX_TOKENS, LOGIN_FROM
  */
+
+import { getSession, handleSendCode, handleVerifyCode, handleMe, handleSignOut } from "./session.js";
 
 const DEFAULT_MAX_TOKENS = 1024;
 const DEFAULT_MODEL = "claude-sonnet-4-6";
@@ -31,6 +38,15 @@ const MODEL_ALIASES = {
   // snapshot since Anthropic retires dated snapshots over time.
   "claude-opus-4-6": "claude-opus-4-8",
 };
+// Only these models can be called through the relays. Anything else falls back
+// to the default, so a visitor can't run up the bill on a larger model.
+const ALLOWED_MODELS = new Set(["claude-sonnet-4-6", "claude-haiku-4-5"]);
+function pickModel(requested, env) {
+  const m = MODEL_ALIASES[requested] || requested;
+  if (m && ALLOWED_MODELS.has(m)) return m;
+  const d = env.DEFAULT_MODEL || DEFAULT_MODEL;
+  return ALLOWED_MODELS.has(d) ? d : DEFAULT_MODEL;
+}
 
 function corsHeaders(origin, allowed) {
   const list = (allowed || "*").split(",").map(s => s.trim());
@@ -91,7 +107,7 @@ function json(body, status, extra = {}) {
   });
 }
 
-async function handleAgentApi(request, env) {
+async function handleAgentApi(request, env, session) {
   const origin = request.headers.get("Origin") || "";
   const cors = corsHeaders(origin, env.ALLOWED_ORIGIN);
 
@@ -117,28 +133,8 @@ async function handleAgentApi(request, env) {
   // Sent once by the site when a new visitor submits the email gate.
   // Dispatches a notification email to the site owner. No storage.
   if (body && body.action === "signup") {
-    const payload = {
-      email:     (body.email || "").toString().trim().slice(0, 200),
-      name:      (body.name  || "").toString().trim().slice(0, 200),
-      origin:    origin,
-      userAgent: (request.headers.get("User-Agent") || "").slice(0, 400),
-    };
-    if (!payload.email || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(payload.email)) {
-      return json({ error: "Valid email required" }, 400, cors);
-    }
-    if (env.rockmouse_logins) {
-      try {
-        await env.rockmouse_logins
-          .prepare("INSERT INTO logins (email, name, user_agent) VALUES (?, ?, ?)")
-          .bind(payload.email, payload.name || null, payload.userAgent || null)
-          .run();
-      } catch (err) {
-        // Never block a visitor over a logging failure.
-        console.warn("D1 insert failed:", err);
-      }
-    }
-    const result = await sendSignupNotification(env, payload);
-    return json({ ok: true, notified: !!result.ok, detail: result }, 200, cors);
+    // Sign-ups are now recorded when the email code is verified (/api/auth/verify).
+    return json({ ok: true, retired: true }, 200, cors);
   }
 
   // ─── AGENT RUN ACTION (default) ───
@@ -159,12 +155,9 @@ async function handleAgentApi(request, env) {
   }
 
   // Soft gate: require the visitor email header (set by the site after the gate is cleared).
-  const visitorEmail = (request.headers.get("X-Visitor-Email") || "").trim();
-  if (!visitorEmail) {
-    return json({ error: "Visitor email required — complete the site gate first" }, 403, cors);
-  }
+  const visitorEmail = session.email;
 
-  model = MODEL_ALIASES[model] || model || MODEL_ALIASES[env.DEFAULT_MODEL] || env.DEFAULT_MODEL || MODEL_ALIASES[DEFAULT_MODEL];
+  model = pickModel(model, env);
   const maxTokens = Math.min(
     requestMaxTokens ? parseInt(requestMaxTokens, 10) : parseInt(env.MAX_TOKENS || DEFAULT_MAX_TOKENS, 10),
     4096
@@ -213,6 +206,10 @@ async function handleAgentApi(request, env) {
 // dashboard, not here) — only you can reach this route at all. This handler
 // doesn't re-check auth; it just renders what Access has already let through.
 async function handleAdminLogins(request, env) {
+  const session = await getSession(request, env);
+  const admins = String(env.ADMIN_EMAILS || "").split(",").map((e) => e.trim().toLowerCase()).filter(Boolean);
+  if (!session) return redirectToGate(request);
+  if (!admins.includes(session.email)) return new Response("Not found", { status: 404 });
   if (!env.rockmouse_logins) {
     return new Response("No database configured.", { status: 500 });
   }
@@ -333,15 +330,12 @@ async function sendDailyDigest(env) {
 }
 
 // ─── VISITOR GATE ───
-// The showcase's email gate sets an rm_visitor_email cookie scoped to
-// .rockmouse.live. Agent pages under /Agents/ are routed through this Worker
+// The showcase's sign-in (email + emailed code, see worker/session.js) sets a
+// signed, HttpOnly rm_session cookie scoped to rockmouse.live and its
+// subdomains. Agent pages under /Agents/ are routed through this Worker
 // (see "run_worker_first" in wrangler.jsonc) so a direct link cannot bypass the
-// gate; the relay at /api/agent requires the same cookie. Visitors without it are
-// sent to the home page, which returns them here after the gate.
-function hasVisitorCookie(request) {
-  const cookie = request.headers.get("Cookie") || "";
-  return /(?:^|;\s*)rm_visitor_email=[^;]+/.test(cookie);
-}
+// sign-in; the relays require the same cookie. Visitors without a valid one are
+// sent to the home page, which returns them here after signing in.
 function redirectToGate(request) {
   const url = new URL(request.url);
   const back = `https://rockmouse.live${url.pathname}${url.search}`;
@@ -355,7 +349,7 @@ async function handleMessagesRelay(request, env) {
     return json({ error: "messages[] required" }, 400, {});
   }
   const payload = {
-    model: MODEL_ALIASES[body.model] || body.model || env.DEFAULT_MODEL || DEFAULT_MODEL,
+    model: pickModel(body.model, env),
     max_tokens: Math.min(parseInt(body.max_tokens, 10) || 1024, 4096),
     messages: body.messages,
   };
@@ -377,25 +371,42 @@ async function handleMessagesRelay(request, env) {
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
+    if (url.pathname.startsWith("/api/auth/")) {
+      if (url.pathname === "/api/auth/send-code") return handleSendCode(request, env);
+      if (url.pathname === "/api/auth/verify") {
+        return handleVerifyCode(request, env, async (who) => {
+          if (env.rockmouse_logins) {
+            try {
+              await env.rockmouse_logins.prepare("INSERT INTO logins (email, name, user_agent) VALUES (?, ?, ?)")
+                .bind(who.email, who.name || null, who.userAgent || null).run();
+            } catch (err) { console.warn("D1 insert failed:", err); }
+          }
+          await sendSignupNotification(env, who);
+        });
+      }
+      if (url.pathname === "/api/auth/me") return handleMe(request, env);
+      if (url.pathname === "/api/auth/sign-out") return handleSignOut();
+      return new Response("Not found", { status: 404 });
+    }
     if (url.pathname.startsWith("/Agents/")) {
-      if (!hasVisitorCookie(request)) return redirectToGate(request);
+      if (!(await getSession(request, env))) return redirectToGate(request);
       return env.ASSETS.fetch(request);
     }
     if (url.pathname === "/api/messages") {
-      // Same-origin, cookie-gated relay in the Anthropic Messages shape, so the
+      // Same-origin, sign-in-gated relay in the Anthropic Messages shape, so the
       // older agent pages (which post {model, max_tokens, system, messages} and
-      // read data.content[].text) can move off the open workers.dev proxy
-      // without changing their client code.
+      // read data.content[].text) work without changing their client code.
       if (request.method === "OPTIONS") return new Response(null, { status: 204 });
       if (request.method !== "POST") return json({ error: "Method not allowed" }, 405, {});
-      if (!hasVisitorCookie(request)) return json({ error: "Sign in on rockmouse.live first" }, 403, {});
+      if (!(await getSession(request, env))) return json({ error: "Sign in on rockmouse.live first" }, 403, {});
       return handleMessagesRelay(request, env);
     }
     if (url.pathname === "/api/agent") {
-      if (request.method !== "OPTIONS" && !hasVisitorCookie(request)) {
+      const session = request.method === "OPTIONS" ? null : await getSession(request, env);
+      if (request.method !== "OPTIONS" && !session) {
         return json({ error: "Sign in on rockmouse.live first" }, 403, {});
       }
-      return handleAgentApi(request, env);
+      return handleAgentApi(request, env, session);
     }
     if (url.pathname === "/admin/logins") {
       return handleAdminLogins(request, env);

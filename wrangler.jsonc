@@ -15,7 +15,8 @@
 	"vars": {
 		"ALLOWED_ORIGIN": "https://rockmouse.live",
 		"DEFAULT_MODEL": "claude-sonnet-4-6",
-		"MAX_TOKENS": "1024"
+		"MAX_TOKENS": "1024",
+		"LOGIN_FROM": "RockMouse Labs <no-reply@rockmouse.live>"
 	},
 	"d1_databases": [
 		{

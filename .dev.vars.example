@@ -4,3 +4,5 @@ DEMO_SHARED_TOKEN=replace-with-a-long-random-string
 RESEND_API_KEY=
 NOTIFY_TO=
 NOTIFY_FROM=
+RM_SESSION_SECRET=replace-with-a-long-random-string
+ADMIN_EMAILS=you@example.com

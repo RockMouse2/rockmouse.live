@@ -169,8 +169,16 @@ footer a{color:var(--navy)}
       <label for="rm-gate-name">Name <span style="font-weight:400; text-transform:none; letter-spacing:0; color:var(--muted);">(optional)</span></label>
       <input id="rm-gate-name" name="name" type="text" autocomplete="name" placeholder="Your name">
       <div class="gate-error" id="rm-gate-error">Please enter a valid email address.</div>
-      <button class="gate-btn" type="submit" id="rm-gate-submit">Enter the showcase</button>
-      <div class="gate-footnote">Already entered? This only asks once per device.</div>
+      <button class="gate-btn" type="submit" id="rm-gate-submit">Email me a code</button>
+      <div class="gate-footnote">We'll email you a 6-digit code. You only need to do this once per device.</div>
+    </form>
+    <form id="rm-gate-code-form" novalidate style="display:none">
+      <p class="lead" id="rm-gate-code-lead">We've emailed a 6-digit code. Enter it below to continue.</p>
+      <label for="rm-gate-code">Sign-in code</label>
+      <input id="rm-gate-code" name="code" type="text" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="123456">
+      <div class="gate-error" id="rm-gate-code-error"></div>
+      <button class="gate-btn" type="submit" id="rm-gate-code-submit">Enter the showcase</button>
+      <div class="gate-footnote"><a href="#" id="rm-gate-restart">Use a different email or send a new code</a></div>
     </form>
   </div>
 </div>

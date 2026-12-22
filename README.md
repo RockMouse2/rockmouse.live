@@ -50,6 +50,22 @@ Settings → Builds → Connect** → pick the repo and branch. From then on,
 every push to that branch redeploys automatically — no more manual
 `wrangler deploy`.
 
+## Sign-in (email code)
+
+Visitors sign in with an emailed 6-digit code (`worker/session.js`). A
+correct code sets a signed, HttpOnly `rm_session` cookie for `rockmouse.live`
+and all its subdomains. Any Worker that gates on the sign-in (this one, plus
+the compliance, practice and retail coaches) must verify that cookie with the
+same secret:
+
+```bash
+wrangler secret put RM_SESSION_SECRET   # same value on every gated Worker
+wrangler secret put ADMIN_EMAILS        # comma-separated, for /admin/logins
+```
+
+`rm_visitor_email` is still set for display and pre-filling only. No server
+trusts it. Rotating `RM_SESSION_SECRET` signs everyone out.
+
 ## Domain
 
 `rockmouse.live` (including `/agents`) is served by this Worker, not by

@@ -675,11 +675,13 @@ async function downloadDocx(id){
 }
 
 /* ─── EMAIL GATE ─────────────────────────────────────────────────
-   Shows the overlay until a visitor enters an email. Stores the
-   email in localStorage so the gate only fires once per browser.
-   Also fires a one-off POST to the proxy so the site owner gets a
-   notification. Silent failure — if the notify POST errors, we
-   still let the visitor in. */
+   Shows the overlay until the visitor has signed in with an emailed code.
+   The server (worker/session.js) emails a 6-digit code, checks it, and sets
+   a signed, HttpOnly rm_session cookie for rockmouse.live and its
+   subdomains. Page JS can't read or forge that cookie, so the gate asks the
+   server (/api/auth/me) whether the visitor is signed in.
+   rm_visitor_email (localStorage + a readable cookie the server also sets)
+   is kept only for display and pre-filling; no server trusts it. */
 function openGate(){
   const g = document.getElementById('rm-gate');
   if(g){ g.classList.add('open'); g.setAttribute('aria-hidden','false'); document.body.style.overflow='hidden'; }
@@ -688,73 +690,83 @@ function closeGate(){
   const g = document.getElementById('rm-gate');
   if(g){ g.classList.remove('open'); g.setAttribute('aria-hidden','true'); document.body.style.overflow=''; }
 }
-/* Shared login state across all *.rockmouse.live subdomains (e.g. elsa.rockmouse.live).
-   localStorage is per-origin and can't cross subdomains, so once a visitor is
-   known we also mirror the email into a cookie scoped to the whole domain. */
-function setSharedCookie(name, value, days){
-  try {
-    const maxAge = days * 24 * 60 * 60;
-    document.cookie = `${name}=${encodeURIComponent(value)}; domain=.rockmouse.live; path=/; max-age=${maxAge}; Secure; SameSite=Lax`;
-  } catch(e){}
-}
-function getCookie(name){
-  try {
-    const safe = name.replace(/[.$?*|{}()[\]\\/+^]/g, '\\$&');
-    const match = document.cookie.match(new RegExp('(?:^|; )' + safe + '=([^;]*)'));
-    return match ? decodeURIComponent(match[1]) : '';
-  } catch(e){ return ''; }
-}
 function getVisitorEmail(){
-  try {
-    const ls = localStorage.getItem('rm_visitor_email');
-    if(ls) return ls;
-  } catch(e){}
-  return getCookie('rm_visitor_email');
+  try { return localStorage.getItem('rm_visitor_email') || ''; } catch(e){ return ''; }
+}
+let GATE_EMAIL = '';
+function showGateStep(step){
+  const emailForm = document.getElementById('rm-gate-form');
+  const codeForm  = document.getElementById('rm-gate-code-form');
+  if(emailForm) emailForm.style.display = step === 'email' ? '' : 'none';
+  if(codeForm)  codeForm.style.display  = step === 'code'  ? '' : 'none';
+  const focusEl = document.getElementById(step === 'email' ? 'rm-gate-email' : 'rm-gate-code');
+  if(focusEl) setTimeout(()=>focusEl.focus(), 50);
+}
+function showGateError(id, msg){
+  const el = document.getElementById(id);
+  if(!el) return;
+  if(msg){ el.textContent = msg; el.classList.add('show'); } else { el.classList.remove('show'); }
+}
+async function postJson(url, body){
+  const res = await fetch(url, { method:'POST', headers:{ 'Content-Type':'application/json' }, credentials:'same-origin', body: JSON.stringify(body) });
+  let data = {};
+  try { data = await res.json(); } catch(e){}
+  return { ok: res.ok, data };
 }
 async function handleGateSubmit(e){
   if(e && e.preventDefault) e.preventDefault();
   const emailInput = document.getElementById('rm-gate-email');
   const nameInput  = document.getElementById('rm-gate-name');
-  const errBox     = document.getElementById('rm-gate-error');
   const btn        = document.getElementById('rm-gate-submit');
   const email = (emailInput.value || '').trim();
   const name  = (nameInput.value  || '').trim();
-
-  const ok = /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
-  if(!ok){
-    errBox.classList.add('show');
-    errBox.textContent = 'Please enter a valid email address.';
+  if(!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)){
+    showGateError('rm-gate-error', 'Please enter a valid email address.');
     emailInput.focus();
     return false;
   }
-  errBox.classList.remove('show');
-  btn.disabled = true;
+  showGateError('rm-gate-error', '');
   const origLabel = btn.textContent;
-  btn.textContent = 'Entering…';
-
-  // Save first so the visitor is not blocked if the notification fails.
-  try { localStorage.setItem('rm_visitor_email', email); if(name) localStorage.setItem('rm_visitor_name', name); } catch(e){}
-  setSharedCookie('rm_visitor_email', email, 180);
-
-  // Fire-and-forget notification. Deliberately not awaited: this must never hold up
-  // the visitor, and a slow or unreachable proxy (offline, blocked by a network
-  // policy, or the file opened locally rather than served) can otherwise hang here
-  // indefinitely — which used to leave the gate stuck open, covering the whole page.
-  if(API_CONFIG.proxyUrl && API_CONFIG.sharedToken){
-    fetch(API_CONFIG.proxyUrl, {
-      method: 'POST',
-      headers: {
-        'Content-Type':  'application/json',
-        'Authorization': 'Bearer ' + API_CONFIG.sharedToken
-      },
-      body: JSON.stringify({ action:'signup', email, name })
-    }).catch(err => console.warn('Signup notification failed:', err));
+  btn.disabled = true; btn.textContent = 'Sending…';
+  try {
+    const { ok, data } = await postJson('/api/auth/send-code', { email, name });
+    if(!ok){ showGateError('rm-gate-error', (data && data.error) || 'We couldn\'t send the code. Please try again.'); return false; }
+    GATE_EMAIL = email;
+    try { if(name) localStorage.setItem('rm_visitor_name', name); } catch(e){}
+    const lead = document.getElementById('rm-gate-code-lead');
+    if(lead) lead.textContent = `We've emailed a 6-digit code to ${email}. Enter it below to continue.`;
+    showGateError('rm-gate-code-error', '');
+    showGateStep('code');
+  } catch(err){
+    showGateError('rm-gate-error', 'We couldn\'t reach the server. Please check your connection and try again.');
+  } finally {
+    btn.disabled = false; btn.textContent = origLabel;
   }
-
-  btn.textContent = origLabel;
-  btn.disabled = false;
-  closeGate();
-  goToReturnUrlIfPresent();
+  return false;
+}
+async function handleCodeSubmit(e){
+  if(e && e.preventDefault) e.preventDefault();
+  const codeInput = document.getElementById('rm-gate-code');
+  const btn       = document.getElementById('rm-gate-code-submit');
+  const code = (codeInput.value || '').replace(/\s+/g, '');
+  if(!/^\d{6}$/.test(code)){
+    showGateError('rm-gate-code-error', 'Enter the 6-digit code from the email.');
+    codeInput.focus();
+    return false;
+  }
+  const origLabel = btn.textContent;
+  btn.disabled = true; btn.textContent = 'Checking…';
+  try {
+    const { ok, data } = await postJson('/api/auth/verify', { email: GATE_EMAIL, code });
+    if(!ok){ showGateError('rm-gate-code-error', (data && data.error) || 'That code didn\'t work. Please try again.'); return false; }
+    try { localStorage.setItem('rm_visitor_email', (data && data.email) || GATE_EMAIL); } catch(e){}
+    closeGate();
+    goToReturnUrlIfPresent();
+  } catch(err){
+    showGateError('rm-gate-code-error', 'We couldn\'t reach the server. Please check your connection and try again.');
+  } finally {
+    btn.disabled = false; btn.textContent = origLabel;
+  }
   return false;
 }
 /* If a subdomain (e.g. ELSA) bounced a visitor here to get gated, send them
@@ -774,18 +786,27 @@ function goToReturnUrlIfPresent(){
   const dest = getSafeReturnUrl();
   if(dest) window.location.href = dest;
 }
-function initGate(){
+async function initGate(){
   const form = document.getElementById('rm-gate-form');
   if(form){ form.addEventListener('submit', handleGateSubmit); }
-  const email = getVisitorEmail();
-  if(!email){
-    openGate();
+  const codeForm = document.getElementById('rm-gate-code-form');
+  if(codeForm){ codeForm.addEventListener('submit', handleCodeSubmit); }
+  const restart = document.getElementById('rm-gate-restart');
+  if(restart){ restart.addEventListener('click', ev => { ev.preventDefault(); showGateStep('email'); }); }
+  const known = getVisitorEmail();
+  const emailInput = document.getElementById('rm-gate-email');
+  if(known && emailInput) emailInput.value = known;
+  let signedIn = false;
+  try {
+    const res = await fetch('/api/auth/me', { credentials:'same-origin', cache:'no-store' });
+    const data = await res.json();
+    signedIn = !!(data && data.signedIn);
+    if(signedIn && data.email){ try { localStorage.setItem('rm_visitor_email', data.email); } catch(e){} }
+  } catch(e){ signedIn = false; }
+  if(!signedIn){
+    if(document.getElementById('rm-gate')){ showGateStep('email'); openGate(); }
   } else {
-    // Backfill/refresh the shared cookie for visitors who were gated before
-    // subdomain sharing existed, or whose cookie has since expired.
-    setSharedCookie('rm_visitor_email', email, 180);
-    // Already gated but arrived here via a subdomain bounce — send them back
-    // immediately instead of showing them the main site.
+    // Already signed in but arrived here via a subdomain bounce — send them back.
     goToReturnUrlIfPresent();
   }
 }
